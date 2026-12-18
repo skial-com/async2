@@ -220,4 +220,8 @@ public void __ext_async2_SetNTVOptional()
     // every drop that schedules a retry fires onError with the new code
     // WS_ERROR_RECONNECTING (-4); a clean close or server CLOSE frame used to
     // reconnect with no callback at all. Behavior change only, no new natives.
+
+    // API version 14: async2_HjsonGetLastError: where and why the last HJSON
+    // parse failed (message, line, column).
+    MarkNativeAsOptional("async2_HjsonGetLastError");
 }

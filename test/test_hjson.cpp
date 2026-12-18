@@ -462,6 +462,36 @@ static void run_hjson_cpp_tests(const std::string& assets_dir) {
            suite_passed, suite_failed, suite_skipped);
 }
 
+// --- Error position and message ---
+
+static void expect_error(const char* s, int line, int col, const char* words, const char* name) {
+    HjsonError err;
+    DataNode* r = HjsonParse(s, strlen(s), &err);
+    if (r) { DataNode::Decref(r); CHECK(false, name); return; }
+    bool ok = err.line == line && err.column == col && err.message.find(words) != std::string::npos;
+    if (!ok) printf("    %s: got %d:%d \"%s\"\n", name, err.line, err.column, err.message.c_str());
+    CHECK(ok, name);
+}
+
+static void test_error_positions() {
+    expect_error("{\n  a: 1\n  b: {\n    c: 2\n", 3, 6, "'{' is never closed", "error: unclosed inner object");
+    expect_error("{\n  a: [1, 2\n}", 3, 1, "a ']' is missing", "error: unclosed array");
+    expect_error("{\n  a: {b: 1\n  ]\n}", 3, 3, "a '}' is missing", "error: ] in an object");
+    expect_error("{\n  a: \"abc\n  b: 1\n}", 2, 6, "not closed on its line", "error: unclosed string");
+    expect_error("{\n  a b: 1\n}", 2, 3, "spaces", "error: key with a space");
+    expect_error("{\n  a: 1\n}\n}", 4, 1, "after the end", "error: one brace too many");
+    expect_error("{\n  x: \"\\q\"\n}", 2, 7, "unknown escape", "error: bad escape");
+    expect_error("{\n  items: [\n    {\n      name: a\n    }\n    {\n      name: b\n", 6, 5, "'{' is never closed", "error: truncated array of objects");
+    expect_error("a: 1\nb: {\n", 2, 4, "'{' is never closed", "error: braceless root");
+    expect_error("", 1, 1, "empty", "error: empty");
+
+    // Success leaves no error behind for the caller to misread
+    HjsonError err;
+    DataNode* r = HjsonParse("{a: 1}", 6, &err);
+    CHECK(r && err.message.empty() && err.line == 0, "error: untouched on success");
+    if (r) DataNode::Decref(r);
+}
+
 int main(int argc, char* argv[]) {
     printf("HJSON parser tests\n\n");
     printf("Unit tests:\n");
@@ -491,6 +521,7 @@ int main(int argc, char* argv[]) {
     test_empty_multiline();
     test_root_value_fallback();
     test_depth_limit();
+    test_error_positions();
 
     printf("  unit: %d passed, %d failed\n\n", passed, failed);
 

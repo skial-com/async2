@@ -221,7 +221,11 @@ https://hjson.github.io/
 // Parse from file (path relative to game directory)
 Json cfg = async2_HjsonParseFile("addons/sourcemod/configs/myconfig.hjson");
 if (cfg == null) {
-    PrintToServer("Failed to parse config");
+    // Where and why it failed (API 14): message, 1-based line and column
+    char err[128];
+    int line, col;
+    async2_HjsonGetLastError(err, sizeof(err), line, col);
+    PrintToServer("myconfig.hjson:%d:%d: %s", line, col, err);
     return;
 }
 

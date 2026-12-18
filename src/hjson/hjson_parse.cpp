@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cerrno>
 #include <memory>
+#include <cstdarg>
+#include <cstdio>
 
 // ---------------------------------------------------------------------------
 // simdjson-inspired optimizations:
@@ -285,6 +287,21 @@ struct Reader {
     const char* data;
     size_t len;
     size_t pos;
+    // The first error found: inner failures set it before the callers above them.
+    bool has_err = false;
+    size_t err_pos = 0;
+    char err_msg[128] = {0};
+
+    bool fail(size_t at, const char* fmt, ...) {
+        if (has_err) return false;
+        has_err = true;
+        err_pos = at;
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(err_msg, sizeof(err_msg), fmt, ap);
+        va_end(ap);
+        return false;
+    }
 
     bool eof() const { return pos >= len; }
     char peek() const { return pos < len ? data[pos] : '\0'; }
@@ -344,6 +361,15 @@ struct Reader {
 
 static DataNode* read_value(Reader& r, int depth);
 
+// A character as text for an error message.
+static const char* show(char c, char* buf) {
+    if (c == 0) { snprintf(buf, 12, "end of text"); return buf; }
+    if (c == '\n' || c == '\r') { snprintf(buf, 12, "newline"); return buf; }
+    if (static_cast<unsigned char>(c) < ' ') { snprintf(buf, 12, "0x%02x", c & 0xff); return buf; }
+    snprintf(buf, 12, "'%c'", c);
+    return buf;
+}
+
 static inline bool is_punctuator(char c) { return (cc(c) & CC_STRUCT) != 0; }
 
 static void utf8_encode(std::string& out, uint32_t cp) {
@@ -365,7 +391,7 @@ static void utf8_encode(std::string& out, uint32_t cp) {
 }
 
 static bool parse_u_escape(Reader& r, uint32_t& cp) {
-    if (r.pos + 4 > r.len) return false;
+    if (r.pos + 4 > r.len) return r.fail(r.pos - 2, "bad \\u escape (needs 4 hex digits)");
     cp = 0;
     for (int i = 0; i < 4; i++) {
         unsigned char h = r.data[r.pos + i];
@@ -373,7 +399,7 @@ static bool parse_u_escape(Reader& r, uint32_t& cp) {
         if (h >= '0' && h <= '9') hex = h - '0';
         else if (h >= 'a' && h <= 'f') hex = h - 'a' + 10;
         else if (h >= 'A' && h <= 'F') hex = h - 'A' + 10;
-        else return false;
+        else return r.fail(r.pos - 2, "bad \\u escape (needs 4 hex digits)");
         cp = cp * 16 + hex;
     }
     r.pos += 4;
@@ -436,7 +462,7 @@ static bool read_multiline_string(Reader& r, std::string& out) {
             r.pos++;
         }
     }
-    return false;
+    return r.fail(tripleStart, "this ''' string is never closed");
 }
 
 // Quoted string reader. Bulk-copies runs of normal characters, only drops
@@ -444,6 +470,7 @@ static bool read_multiline_string(Reader& r, std::string& out) {
 static bool read_quoted_string(Reader& r, std::string& out, bool allowML = true) {
     char quote = r.peek();
     if (!(cc(quote) & CC_QUOTE)) return false;
+    size_t start = r.pos;
     r.next();
 
     if (cc(quote) & CC_SQUOTE) {
@@ -465,10 +492,10 @@ static bool read_quoted_string(Reader& r, std::string& out, bool allowML = true)
 
         char c = r.next();
         if (c == quote) return true;
-        if (c == '\n' || c == '\r') return false;
+        if (c == '\n' || c == '\r') return r.fail(start, "this string is not closed on its line (missing %c)", quote);
         if (c != '\\') { out += c; continue; }
 
-        if (r.pos >= r.len) return false;
+        if (r.pos >= r.len) return r.fail(start, "this string is never closed (missing %c)", quote);
         char esc = r.next();
         switch (esc) {
             case '"':  out += '"';  break;
@@ -481,15 +508,18 @@ static bool read_quoted_string(Reader& r, std::string& out, bool allowML = true)
             case 'r':  out += '\r'; break;
             case 't':  out += '\t'; break;
             case 'u': {
-                uint32_t cp;
+                uint32_t cp = 0;
                 if (!parse_u_escape(r, cp)) return false;
                 utf8_encode(out, cp);
                 break;
             }
-            default: return false;
+            default: {
+                char b[12];
+                return r.fail(r.pos - 2, "unknown escape after \\: %s", show(esc, b));
+            }
         }
     }
-    return false;
+    return r.fail(start, "this string is never closed (missing %c)", quote);
 }
 
 static bool read_unquoted_key(Reader& r, std::string& out) {
@@ -500,30 +530,35 @@ static bool read_unquoted_key(Reader& r, std::string& out) {
     while (r.pos < r.len) {
         char c = r.data[r.pos];
         if (c == ':') {
-            if (keyEnd <= keyStart) return false;
+            if (keyEnd <= keyStart) return r.fail(r.pos, "a key is missing before ':'");
             if (firstSpace >= 0 && static_cast<size_t>(firstSpace) != keyEnd)
-                return false;
+                return r.fail(keyStart, "a key cannot have spaces in it (quote it, or a ':' is missing)");
             out.assign(r.data + keyStart, keyEnd - keyStart);
             return true;
         }
         if (c <= ' ') {
-            if (c == 0) return false;
+            if (c == 0) return r.fail(keyStart, "expected a key and ':', found the end of the text");
             if (firstSpace < 0) firstSpace = static_cast<int>(r.pos);
             r.pos++;
         } else {
-            if (is_punctuator(c)) return false;
+            if (is_punctuator(c)) {
+                char b[12];
+                if (keyEnd <= keyStart)
+                    return r.fail(r.pos, "expected a key, found %s", show(c, b));
+                return r.fail(r.pos, "expected ':' after the key, found %s", show(c, b));
+            }
             r.pos++;
             keyEnd = r.pos;
         }
     }
-    return false;
+    return r.fail(keyStart, "expected a key and ':', found the end of the text (a '}' or ']' missing, or one too many?)");
 }
 
 static bool read_key(Reader& r, std::string& out) {
     char c = r.peek();
     if (cc(c) & CC_QUOTE) {
         if ((cc(c) & CC_SQUOTE) && r.peek_at(1) == '\'' && r.peek_at(2) == '\'')
-            return false;
+            return r.fail(r.pos, "a key cannot be a ''' string");
         return read_quoted_string(r, out, false);
     }
     return read_unquoted_key(r, out);
@@ -597,7 +632,11 @@ static inline bool is_comment_start(const char* data, size_t pos, size_t len) {
 
 static DataNode* read_unquoted_value(Reader& r) {
     char first = r.peek();
-    if (is_punctuator(first)) return nullptr;
+    if (is_punctuator(first)) {
+        char b[12];
+        r.fail(r.pos, "expected a value, found %s", show(first, b));
+        return nullptr;
+    }
 
     size_t valStart = r.pos;
     size_t valEnd = valStart;
@@ -622,7 +661,7 @@ static DataNode* read_unquoted_value(Reader& r) {
     }
 
     size_t valLen = valEnd - valStart;
-    if (valLen == 0) return nullptr;
+    if (valLen == 0) { r.fail(valStart, "expected a value"); return nullptr; }
 
     DataNode* kw = try_parse_keyword_or_number(r.data + valStart, valLen);
     if (kw) return kw;
@@ -632,13 +671,24 @@ static DataNode* read_unquoted_value(Reader& r) {
 
 static DataNode* read_object(Reader& r, int depth, bool braced = true) {
     auto* obj = DataNode::MakeObject();
+    size_t open = braced ? r.pos - 1 : r.pos;
 
     r.skip_ws();
     while (r.pos < r.len && !(braced && r.data[r.pos] == '}')) {
+        if (r.data[r.pos] == ']') {
+            r.fail(r.pos, "found ']' while a '{' is still open (a '}' is missing)");
+            DataNode::Decref(obj);
+            return nullptr;
+        }
         std::string key;
         if (!read_key(r, key)) { DataNode::Decref(obj); return nullptr; }
         r.skip_ws();
-        if (r.peek() != ':') { DataNode::Decref(obj); return nullptr; }
+        if (r.peek() != ':') {
+            char b[12];
+            r.fail(r.pos, "expected ':' after the key \"%.40s\", found %s", key.c_str(), show(r.peek(), b));
+            DataNode::Decref(obj);
+            return nullptr;
+        }
         r.pos++;
         r.skip_ws();
 
@@ -649,7 +699,11 @@ static DataNode* read_object(Reader& r, int depth, bool braced = true) {
     }
 
     if (braced) {
-        if (r.pos >= r.len || r.data[r.pos] != '}') { DataNode::Decref(obj); return nullptr; }
+        if (r.pos >= r.len || r.data[r.pos] != '}') {
+            r.fail(open, "this '{' is never closed (a '}' is missing)");
+            DataNode::Decref(obj);
+            return nullptr;
+        }
         r.pos++;
     }
     return obj;
@@ -657,24 +711,34 @@ static DataNode* read_object(Reader& r, int depth, bool braced = true) {
 
 static DataNode* read_array(Reader& r, int depth) {
     auto* arr = DataNode::MakeArray();
+    size_t open = r.pos - 1;
 
     r.skip_ws();
     while (r.pos < r.len && r.data[r.pos] != ']') {
+        if (r.data[r.pos] == '}') {
+            r.fail(r.pos, "found '}' while a '[' is still open (a ']' is missing)");
+            DataNode::Decref(arr);
+            return nullptr;
+        }
         DataNode* val = read_value(r, depth + 1);
         if (!val) { DataNode::Decref(arr); return nullptr; }
         arr->Arr().push_back(val);
         r.skip_separator();
     }
 
-    if (r.pos >= r.len || r.data[r.pos] != ']') { DataNode::Decref(arr); return nullptr; }
+    if (r.pos >= r.len || r.data[r.pos] != ']') {
+        r.fail(open, "this '[' is never closed (a ']' is missing)");
+        DataNode::Decref(arr);
+        return nullptr;
+    }
     r.pos++;
     return arr;
 }
 
 static DataNode* read_value(Reader& r, int depth) {
-    if (depth > kMaxDepth) return nullptr;
+    if (depth > kMaxDepth) { r.fail(r.pos, "nested deeper than %d", kMaxDepth); return nullptr; }
     r.skip_ws();
-    if (r.pos >= r.len) return nullptr;
+    if (r.pos >= r.len) { r.fail(r.pos, "expected a value, found the end of the text"); return nullptr; }
 
     char c = r.data[r.pos];
     if (c == '{') { r.pos++; return read_object(r, depth); }
@@ -687,12 +751,73 @@ static DataNode* read_value(Reader& r, int depth) {
     return read_unquoted_value(r);
 }
 
+static DataNode* parse(Reader& r) {
+    r.skip_ws();
+    if (r.pos >= r.len) { r.fail(r.pos, "no value (the text is empty or only comments)"); return nullptr; }
+
+    char c = r.data[r.pos];
+
+    if (c == '[') {
+        // Array — parse directly
+        DataNode* result = read_value(r, 0);
+        if (!result) return nullptr;
+        r.skip_ws();
+        if (r.pos < r.len) {
+            r.fail(r.pos, "more text after the end of the array");
+            DataNode::Decref(result);
+            return nullptr;
+        }
+        return result;
+    }
+
+    if (c != '{') {
+        // Not { or [ — try as braceless root object first, fall back to single value.
+        // This single-pass approach avoids re-parsing the first key.
+        DataNode* result = read_object(r, 0, false);
+        if (result) {
+            r.skip_ws();
+            if (r.pos >= r.len) return result;
+            r.fail(r.pos, "expected a key, found %c", r.data[r.pos]);
+            DataNode::Decref(result);
+        }
+        // Fall back to single value; if that fails too, the object's error is the one to report
+        Reader asObject = r;
+        r.has_err = false;
+        r.pos = 0;
+        r.skip_ws();
+        DataNode* val = read_value(r, 0);
+        if (val) {
+            r.skip_ws();
+            if (r.pos >= r.len) return val;
+            DataNode::Decref(val);
+        }
+        r.has_err = asObject.has_err;
+        r.err_pos = asObject.err_pos;
+        memcpy(r.err_msg, asObject.err_msg, sizeof(r.err_msg));
+        return nullptr;
+    }
+
+    // Braced object — parse directly
+    DataNode* result = read_value(r, 0);
+    if (!result) return nullptr;
+    r.skip_ws();
+    if (r.pos < r.len) {
+        r.fail(r.pos, "more text after the end of the object (one '}' too many?)");
+        DataNode::Decref(result);
+        return nullptr;
+    }
+    return result;
+}
+
 } // anonymous namespace
 
 // ===== Public API ==========================================================
 
-DataNode* HjsonParse(const char* data, size_t len) {
-    if (!data || len == 0) return nullptr;
+DataNode* HjsonParse(const char* data, size_t len, HjsonError* err) {
+    if (!data || len == 0) {
+        if (err) { *err = HjsonError(); err->line = 1; err->column = 1; err->message = "the text is empty"; }
+        return nullptr;
+    }
 
     // Thread-safe one-time init (C++11 guarantees static local init is safe)
     static const bool inited = [] {
@@ -708,45 +833,17 @@ DataNode* HjsonParse(const char* data, size_t len) {
     memset(padded.get() + len, 0, kPadding);
 
     Reader r{padded.get(), len, 0};
-    r.skip_ws();
-    if (r.pos >= r.len) return nullptr;
-
-    char c = r.data[r.pos];
-
-    if (c == '[') {
-        // Array — parse directly
-        DataNode* result = read_value(r, 0);
-        if (!result) return nullptr;
-        r.skip_ws();
-        if (r.pos < r.len) { DataNode::Decref(result); return nullptr; }
-        return result;
+    DataNode* result = parse(r);
+    if (!result && err) {
+        *err = HjsonError();
+        size_t at = r.has_err ? (r.err_pos < len ? r.err_pos : len) : r.pos;
+        err->offset = at;
+        err->line = 1;
+        size_t lineStart = 0;
+        for (size_t i = 0; i < at; i++)
+            if (data[i] == '\n') { err->line++; lineStart = i + 1; }
+        err->column = static_cast<int>(at - lineStart) + 1;
+        err->message = r.has_err ? r.err_msg : "malformed HJSON";
     }
-
-    if (c != '{') {
-        // Not { or [ — try as braceless root object first, fall back to single value.
-        // This single-pass approach avoids re-parsing the first key.
-        DataNode* result = read_object(r, 0, false);
-        if (result) {
-            r.skip_ws();
-            if (r.pos >= r.len) return result;
-            DataNode::Decref(result);
-        }
-        // Fall back to single value
-        r.pos = 0;
-        r.skip_ws();
-        DataNode* val = read_value(r, 0);
-        if (val) {
-            r.skip_ws();
-            if (r.pos >= r.len) return val;
-            DataNode::Decref(val);
-        }
-        return nullptr;
-    }
-
-    // Braced object — parse directly
-    DataNode* result = read_value(r, 0);
-    if (!result) return nullptr;
-    r.skip_ws();
-    if (r.pos < r.len) { DataNode::Decref(result); return nullptr; }
     return result;
 }
