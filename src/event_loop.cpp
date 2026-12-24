@@ -342,8 +342,8 @@ void EventLoop::OnSocketActivity(uv_poll_t* req, int status, int events) {
     CurlSocketContext* socket_ctx = static_cast<CurlSocketContext*>(req->data);
     EventLoop* self = static_cast<EventLoop*>(socket_ctx->uv_poll_handle.loop->data);
 
-    uv_timer_stop(&self->timeout_);
-
+    // Don't stop timeout_ here: curl only calls OnCurlTimeout when its next deadline changes and otherwise
+    // counts on the timer still running. Without it a silent server is never timed out.
     int running;
     int flags = 0;
     if (status < 0) {
